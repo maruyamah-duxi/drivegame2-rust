@@ -705,6 +705,95 @@ if GITWORD.search(rest):
 # $\x27\\x2e…\x27（ANSI-C 引用）は shlex では名前を復元できないので、触れているものとして扱う
 if (touches[0] or PROTECTED.search(cmd) or "$\x27" in cmd) and not readonly_ok[0]:
     out.append("ask\t-")
+
+# ---- commit / push を含むコマンドは「単純な形」に限る ----
+# シェルの書き方をすべて追うことはできないので、commit / push を含むコマンドは、検査先を確実に決められる
+# 形（cd、git add / commit / push などを && か ; か改行でつなぐだけ）でなければ止める。
+# 変数・コマンド置換・パイプ・バックグラウンド・サブシェル・リダイレクト・別のシェル・git -c などを使う
+# commit / push は、分けて単純な形で実行し直してもらう（コミットメッセージの "$(cat <<\x27EOF\x27 … EOF)" と
+# -F - <<\x27EOF\x27 は、本文が展開されないので使ってよい）
+STRICT_GIT_SUBS = {"add", "commit", "push", "status", "diff", "log", "show", "fetch", "rev-parse", "ls-files",
+                   "branch", "remote", "init"}
+STRICT_CMDS = {"cd", "pwd", "echo", "printf", "true", "ls", "sleep"}
+MSG_SUBST = re.compile(r"\$\(\s*cat\s+<<-?\s*([\x27\"])([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\n.*?\n[ \t]*\2[ \t]*\n\s*\)", re.S)
+MSG_HEREDOC = re.compile(r"<<-?\s*(?:([\x27\"])([A-Za-z_][A-Za-z0-9_]*)\1|\\([A-Za-z_][A-Za-z0-9_]*))[ \t]*\n.*?\n[ \t]*(?:\2|\3)[ \t]*(?=\n|$)", re.S)
+
+def strict_problem(text):
+    t = MSG_SUBST.sub("MSG", text)
+    t = MSG_HEREDOC.sub("", t)
+    # 一重引用符の外の $ と ` は、変数やコマンド置換（中身を決められない）
+    q = None
+    for k, ch in enumerate(t):
+        if q:
+            if ch == q:
+                q = None
+            elif q == "\"" and ch in "$`":
+                return "引用符の中の変数・コマンド置換"
+            continue
+        if ch in "\x27\"":
+            q = ch
+        elif ch in "$`":
+            return "変数・コマンド置換"
+        elif ch == "\\" and t[k + 1:k + 2] == "\n":
+            continue
+    if "<<" in t:
+        return "ヒアドキュメント（コミットメッセージ以外）"
+    lex = shlex.shlex(re.sub(r"\\\n", "", t).replace("\n", " ;\n"), posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        toks = list(lex)
+    except ValueError:
+        return "字句に分けられない書き方"
+    segs, seg = [], []
+    for tok in toks + [";"]:
+        if tok and set(tok) <= set(";&|()<>"):
+            if tok in (";", "&&", ";;") or set(tok) <= {";"}:
+                if seg:
+                    segs.append(seg)
+                seg = []
+                continue
+            if tok in (">", ">&", "2>&1") or tok.startswith(">"):
+                seg.append(tok)
+                continue
+            return "パイプ・バックグラウンド・サブシェル・|| などの区切り（" + tok + "）"
+        seg.append(tok)
+    for sg in segs:
+        for k, a in enumerate(sg):
+            if a.startswith(">") or a == ">&":
+                nxt = sg[k + 1] if k + 1 < len(sg) else ""
+                if not (nxt == "/dev/null" or ("&" in a and nxt.isdigit())):
+                    return "リダイレクトによる書き込み"
+        words = [a for k, a in enumerate(sg) if not (a.startswith(">") or (k and sg[k - 1].startswith(">")) or a == "2")]
+        if not words:
+            continue
+        if ASSIGN.match(words[0]):
+            return "環境変数の代入（" + words[0].split("=", 1)[0] + "）"
+        c0 = words[0]
+        if c0 in STRICT_CMDS:
+            continue
+        if c0 != "git":
+            return "git 以外のコマンド（" + c0 + "）"
+        i = 1
+        while i < len(words) and words[i].startswith("-"):
+            if words[i] == "-C" and i + 1 < len(words):
+                i += 2
+            elif words[i] == "--no-pager":
+                i += 1
+            else:
+                return "git のオプション（" + words[i] + "）"
+        if i >= len(words) or words[i] not in STRICT_GIT_SUBS:
+            return "git のサブコマンド（" + (words[i] if i < len(words) else "なし") + "）"
+        for a in words[i + 1:]:
+            if a.startswith(("--exec", "--receive-pack", "--upload-pack", "--output", "--ext-diff", "--template")):
+                return "git のオプション（" + a + "）"
+    return None
+
+if any(o.split("\t", 1)[0] in ("commit", "push") for o in out):
+    why = strict_problem(cmd)
+    if why:
+        out.append("opaque\tcommit / push を含むコマンドに、検査先を確実に決められない書き方（" + why + "）があります。"
+                   "cd と git add / git commit / git push などを && でつなぐだけの単純な形にして、"
+                   "ほかの処理は別のコマンドに分けて実行してください")
 # 決められないパスは、commit / push があるときだけ問題にする（git status などは止めない）
 if not any(o.split("\t", 1)[0] in ("commit", "push", "subst", "opaque") for o in out):
     out = [o for o in out if not o.startswith("unresolved\t")]
@@ -895,7 +984,7 @@ while IFS="$(printf '\t')" read -r kind dir gitdir refs remote; do
   fi
   [ "$kind" = forceadd ] && continue   # commit の検査のときに使う
   if [ "$kind" = ask ]; then ASK=1; continue; fi
-  [ "$kind" = opaque ] && block "${dir}（検査できないため、念のため止めました）。"
+  [ "$kind" = opaque ] && block "${dir}（念のため止めました）。"
   if [ "$kind" = unresolved ]; then
     block "コマンド中のパス（${dir}）が変数を含んでいて、どこを commit / push するのか決められないため止めました。パスを直接書いて実行し直してください。"
   fi
