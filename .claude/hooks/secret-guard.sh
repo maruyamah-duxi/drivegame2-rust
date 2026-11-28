@@ -271,7 +271,7 @@ def check_readonly(seg):
     for k, t in enumerate(seg):
         if t in REDIRECTS:
             nxt = seg[k + 1] if k + 1 < len(seg) else ""
-            if nxt != "/dev/null" and not nxt.isdigit():
+            if nxt != "/dev/null" and not ("&" in t and nxt.isdigit()):   # 2>&1 だけが fd の複製
                 return False
     w = list(seg)
     while w and ASSIGN.match(w[0]):        # 先頭の環境変数の代入だけを除く（引数の x=y は残す）
@@ -450,8 +450,8 @@ def segment(seg, here):
     # 同じコマンドの中で、commit より前にファイルを書き換えうる文があるか（フックは実行前に一度だけ
     # 動くので、後から書き込まれる内容は検査できない）。シェルの -c は中身を別に解析する
     # git の文は下でサブコマンドを見て判断する（コミットメッセージの "$(cat …)" を書き込みと取り違えない）
-    has_subst = any("`" in t or "$(" in t for t in seg)
-    if os.path.basename(seg[0]) != "git" and not check_readonly(seg) and (seg[0] not in NON_WRITE or has_subst) \
+    # export -p > file のように、NON_WRITE の語でもリダイレクトやコマンド置換があれば書き込みうる
+    if os.path.basename(seg[0]) != "git" and not check_readonly(seg) and (seg[0] not in NON_WRITE or writes_by_shell(seg)) \
             and not (os.path.basename(seg[0]) in SHELLS and "-c" in seg[1:-1]):
         wrote[0] = True
     if not check_readonly(seg):
