@@ -16,7 +16,8 @@
 # 限界: eval や別スクリプトの中で実行される git は追えない（git と commit / push の文字が
 #       コマンド中にあれば、作業ディレクトリでの commit / push として検査はする）。
 #       別名でコピーした git の実行ファイル（cp /usr/bin/git /tmp/vcs など）も追えない
-#       （最後の砦は CI の security.yml）。フックはコマンドの実行前に一度だけ動くので、同じコマンドの中で
+#       （最後の砦は CI の security.yml）。python や node などのスクリプトの中から実行される git も追えない。
+#       実行するコマンドが変数で決まる（$g $p）ものと、中身が実行時に決まる eval は止める。フックはコマンドの実行前に一度だけ動くので、同じコマンドの中で
 #       commit より前にファイルを書き換える文があると書き換え後の内容を検査できない。その場合は止めて、
 #       書き換えと commit を分けて実行してもらう。git のエイリアスは展開して追い、! で始まるシェルの
 #       エイリアスは中身を追えないので止める。
@@ -582,6 +583,23 @@ def segment(seg, here):
             return prev
         cdhist.append(here)
         return resolve(here, args[0], env)
+    # 実行するコマンド自体が変数（$g $p、"$CMD" など）なら、分かる値に展開する。値が分からなければ、
+    # git かどうか決められない（printf や base64 で組み立てた git push など）ので止める
+    if seg[0].startswith("$") or "`" in seg[0]:
+        v = VAR.sub(lambda m: (var_value(m) if (m.group(1) or m.group(2)) in shell_vars
+                               else os.environ.get(m.group(1) or m.group(2), m.group(0))), seg[0])
+        if "$" in v or "`" in v or not v:
+            out.append("opaque\t実行するコマンドが変数（" + seg[0] + "）で、中身を決められません")
+            return here
+        seg = [v] + seg[1:]
+    # eval は、引数が文字そのもの（変数・コマンド置換なし）なら中身を解析し、そうでなければ止める
+    if seg[0] == "eval":
+        body = " ".join(seg[1:])
+        if "$" in body or "`" in body:
+            out.append("opaque\teval の中身が実行時に決まり、検査先を決められません")
+            return here
+        parse(body, here)
+        return here
     # bash -c "…" / sh -c "…" は、中のコマンドをその場所から解析する
     if os.path.basename(seg[0]) in SHELLS and "-c" in seg[1:-1]:
         parse(seg[seg.index("-c", 1) + 1], here)
@@ -737,6 +755,9 @@ def segment(seg, here):
             out.append("commit\t" + pd + "\t" + (pg or "-"))
         else:
             refs, remote = push_sources(seg[i + 1:])
+            # 送る ref の指定が無く push.default=matching なら、同名のブランチを全部送る
+            if refs == ["HEAD"] and git_config(pd, pg, "push.default") == "matching":
+                refs = ["--branches"]
             out.append("push\t" + pd + "\t" + (pg or "-") + "\t" + (" ".join(refs) or "-") + "\t" + (remote or "-"))
     found[sub] = True
     return here
