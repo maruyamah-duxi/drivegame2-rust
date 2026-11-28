@@ -800,26 +800,36 @@ def strict_problem(text):
     t = strip_msg_subst(text)
     t = MSG_HEREDOC.sub(lambda m: m.group(1), t)
     # 一重引用符の外の $ と ` は、変数やコマンド置換（中身を決められない）
-    q, skip = None, False
+    # バックスラッシュのエスケープも POSIX シェルと同じく扱う（引用符の外は次の 1 文字、二重引用符の中は
+    # $ ` " \ 改行の前だけがエスケープ、一重引用符の中はエスケープ無し）。\" で引用符の状態を取り違えない
+    q, skip, esc = None, False, False
     for k, ch in enumerate(t):
         if skip:                                  # # コメントは行末まで見ない
             skip = ch != "\n"
             continue
-        if not q and ch == "#" and (k == 0 or t[k - 1] in " \t\n;&|"):
-            skip = True
+        if esc:
+            esc = False
             continue
-        if q:
-            if ch == q:
+        if q == "\x27":
+            if ch == "\x27":
                 q = None
-            elif q == "\"" and ch in "$`":
+            continue
+        if q == "\"":
+            if ch == "\\" and t[k + 1:k + 2] in ("$", "`", "\"", "\\", "\n"):
+                esc = True
+            elif ch == "\"":
+                q = None
+            elif ch in "$`":
                 return "引用符の中の変数・コマンド置換"
             continue
-        if ch in "\x27\"":
+        if ch == "\\":
+            esc = True
+        elif ch == "#" and (k == 0 or t[k - 1] in " \t\n;&|"):
+            skip = True
+        elif ch in "\x27\"":
             q = ch
         elif ch in "$`":
             return "変数・コマンド置換"
-        elif ch == "\\" and t[k + 1:k + 2] == "\n":
-            continue
     if "<<" in t:
         return "ヒアドキュメント（コミットメッセージ以外）"
     lex = shlex.shlex(re.sub(r"\\\n", "", t).replace("\n", " ;\n"), posix=True, punctuation_chars=True)
