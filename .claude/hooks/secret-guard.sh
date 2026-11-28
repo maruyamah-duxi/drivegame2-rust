@@ -322,6 +322,22 @@ KNOWN_SUBS = {"commit", "push", "add", "status", "diff", "log", "show", "fetch",
 import time
 ALIAS_DEADLINE = time.monotonic() + max(0, int(os.environ.get("SG_BUDGET") or "20"))
 
+def git_config(where, gitdir, key):
+    """リポジトリの設定値。無ければ None（確認できなければ止める）"""
+    import subprocess
+    left = ALIAS_DEADLINE - time.monotonic()
+    if left <= 0:
+        out.append("opaque\tgit の設定を確認する時間が足りません")
+        return None
+    cmd = ["git"] + (["--git-dir", gitdir] if gitdir else []) + ["config", "--get", key]
+    try:
+        r = subprocess.run(cmd, cwd=where if os.path.isdir(where) else None, capture_output=True, text=True,
+                           timeout=min(5, left))
+    except Exception:
+        out.append("opaque\tgit の設定（" + key + "）を確認できませんでした")
+        return None
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
 def git_alias(where, gitdir, name):
     """設定済みの git エイリアスの中身。無ければ None。
     フック全体の期限に収まるよう、使ってよい時間（SG_BUDGET）を超えたら確認できないとして止める"""
@@ -339,7 +355,8 @@ def git_alias(where, gitdir, name):
         return None
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
-PROTECTED_PATHS = [".claude", ".gitleaks.toml", ".gitleaksignore"]
+# サブディレクトリから実行しても、リポジトリのルートの .claude などを指すよう :/ を付ける
+PROTECTED_PATHS = [":/.claude", ":/.gitleaks.toml", ":/.gitleaksignore"]
 
 def protected_changes(where, gitdir, sub, args):
     """切り替え先・取り込む変更で、フックや検査設定（.claude など）の中身が変わるか。分からなければ変わるとみなす"""
@@ -605,6 +622,11 @@ def segment(seg, here):
     if wt_opt is None and "core.worktree" in cfg:    # git -c core.worktree=… も作業ツリーを変える
         wt_opt = cfg["core.worktree"]
     gd_opt_given, wt_opt_given = gd_opt is not None, wt_opt is not None
+    if wt_opt is None and len(seg) > i and seg[i] in ("commit", "push"):
+        # リポジトリの設定（.git/config）の core.worktree も作業ツリーを変える
+        wt_cfg = git_config(c, resolve(c, gd_opt, env) if gd_opt else "", "core.worktree")
+        if wt_cfg:
+            wt_opt = wt_cfg
     if gd_opt is None:
         gd_opt = env.get("GIT_DIR")
     if wt_opt is None:
@@ -642,6 +664,17 @@ def segment(seg, here):
             words = shlex.split(val)
         except ValueError:
             words = []
+        # エイリアスの値が git のグローバルオプションで始まる（alias.ci = -c x=y commit）なら読み飛ばす
+        while words and words[0].startswith("-"):
+            if words[0] == "-c" and len(words) > 1 and "=" in words[1]:
+                k, v = words[1].split("=", 1)
+                cfg[k.lower()] = v
+                words = words[2:]
+            elif words[0] in ("--no-pager", "-p", "--paginate", "-P"):
+                words = words[1:]
+            else:
+                out.append("opaque\tgit のエイリアス「" + sub + "」の中身（" + words[0] + " で始まる）を追えません")
+                return here
         if not words:
             break
         sub, rest_args = words[0], words[1:] + rest_args
@@ -1042,7 +1075,10 @@ scan_push() {
       *) (cd "$dir" && git rev-parse --verify -q "$r^{commit}") >/dev/null 2>&1 && ok="$ok $r" ;;
     esac
   done
-  [ -z "$ok" ] && ok=" HEAD"
+  if [ -z "$ok" ]; then
+    # push 先の ref の指定が無いとき、push.default=matching なら同名のブランチを全部 push する
+    if [ "$(cd "$dir" && git config --get push.default 2>/dev/null)" = matching ]; then ok=" --branches"; else ok=" HEAD"; fi
+  fi
   # push 先が設定済みのリモート名なら、そのリモートにまだ無いコミットだけを見る。
   # 指定が無ければ、上流（なければ origin）。URL など特定できない宛先なら、push する全コミットを見る。
   if [ -z "$remote" ]; then
