@@ -346,9 +346,11 @@ def protected_changes(where, gitdir, sub, args):
     import subprocess
     if sub in ("pull", "am"):
         return True                                  # まだ手元に無い変更を取り込む
-    refs = [a for a in args if not a.startswith("-") and a != "--"]
+    if sub == "rebase" and any(a in ("--continue", "--abort", "--skip", "--quit") for a in args):
+        return False                                 # 進行中の rebase の続き（新しい切り替え先は無い）
+    refs = [("@{-1}" if a == "-" else a) for a in args if (not a.startswith("-") or a == "-") and a != "--"]
     if "--" in args:
-        refs = [a for a in args[:args.index("--")] if not a.startswith("-")]
+        refs = [("@{-1}" if a == "-" else a) for a in args[:args.index("--")] if not a.startswith("-") or a == "-"]
     if sub in ("checkout", "switch"):
         if any(a in ("-b", "-B", "-c", "-C", "--orphan") for a in args):
             refs = refs[1:]                          # 新しいブランチ名の次が起点（無ければ HEAD のまま）
@@ -664,7 +666,7 @@ def segment(seg, here):
         touches[0] = True
     # ブランチの切り替え・マージなどで、フックや検査設定の中身が変わるなら確認を求める
     if sub in ("checkout", "switch", "merge", "rebase", "cherry-pick", "revert", "pull", "am", "reset"):
-        if protected_changes(c, gd, sub, rest_args):
+        if protected_changes(d, gd, sub, rest_args):
             touches[0] = True
     if sub == "add":
         # git add -f / --force は .gitignore に一致するファイルも足す。フックの時点ではまだ実行前なので、
@@ -760,9 +762,42 @@ STRICT_CMDS = {"cd", "pwd", "echo", "printf", "true", "ls", "sleep"}
 MSG_SUBST = re.compile(r"((?:^|\s)(?:-m|--message)(?:=|\s+)\")\$\(\s*cat\s+<<-?\s*([\x27\"])([A-Za-z_][A-Za-z0-9_]*)\2[ \t]*\n.*?\n[ \t]*\3[ \t]*\n\s*\)", re.S)
 MSG_HEREDOC = re.compile(r"((?:^|\s)(?:-F|--file)(?:=|\s+)-\s*)<<-?\s*(?:([\x27\"])([A-Za-z_][A-Za-z0-9_]*)\2|\\([A-Za-z_][A-Za-z0-9_]*))[ \t]*\n.*?\n[ \t]*(?:\3|\4)[ \t]*(?=\n|$)", re.S)
 
+MSG_START = re.compile(r"((?:^|\s)(?:-m|--message)(?:=|\s+)\")\$\(\s*cat\s+<<(-?)\s*([\x27\"])([A-Za-z_][A-Za-z0-9_]*)\3[ \t]*\n")
+
+def strip_msg_subst(text):
+    """-m "$(cat <<\x27EOF\x27 … EOF
+)" を MSG に置き換える。実際のシェルと同じく、最初に現れた終端語の行で
+    本文が終わるものとし、その直後が空白と ) だけのときに限る（それ以外は置き換えず、単純な形ではないとして止める）"""
+    out, pos = [], 0
+    while True:
+        m = MSG_START.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            return "".join(out)
+        dash, word = m.group(2) == "-", m.group(4)
+        i, end = m.end(), None
+        while i <= len(text):
+            j = text.find("\n", i)
+            line = text[i:] if j < 0 else text[i:j]
+            if (line.lstrip("\t") if dash else line) == word:
+                rest = text[(len(text) if j < 0 else j + 1):]
+                k = len(rest) - len(rest.lstrip())
+                if rest[k:k + 1] == ")":
+                    end = (len(text) if j < 0 else j + 1) + k + 1
+                break
+            if j < 0:
+                break
+            i = j + 1
+        if end is None:
+            out.append(text[pos:m.end()])
+            pos = m.end()
+            continue
+        out.append(text[pos:m.start()] + m.group(1) + "MSG")
+        pos = end
+
 def strict_problem(text):
     # コミットメッセージの位置（-m "$(cat <<\x27EOF\x27 …)" と -F - <<\x27EOF\x27）のものだけを、本文ごと除く
-    t = MSG_SUBST.sub(lambda m: m.group(1) + "MSG", text)
+    t = strip_msg_subst(text)
     t = MSG_HEREDOC.sub(lambda m: m.group(1), t)
     # 一重引用符の外の $ と ` は、変数やコマンド置換（中身を決められない）
     q, skip = None, False
