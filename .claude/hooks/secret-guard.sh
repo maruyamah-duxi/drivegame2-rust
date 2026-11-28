@@ -259,7 +259,7 @@ def writes_by_shell(seg):
     for k, t in enumerate(seg):
         if t in REDIRECTS:
             nxt = seg[k + 1] if k + 1 < len(seg) else ""
-            if nxt != "/dev/null" and not ("&" in t and nxt.isdigit()):
+            if nxt != "/dev/null" and not (t == ">&" and nxt.isdigit()):
                 return True
     return False
 
@@ -271,7 +271,7 @@ def check_readonly(seg):
     for k, t in enumerate(seg):
         if t in REDIRECTS:
             nxt = seg[k + 1] if k + 1 < len(seg) else ""
-            if nxt != "/dev/null" and not ("&" in t and nxt.isdigit()):   # 2>&1 だけが fd の複製
+            if nxt != "/dev/null" and not (t == ">&" and nxt.isdigit()):   # 2>&1 だけが fd の複製（&> は書き込み）
                 return False
     w = list(seg)
     while w and ASSIGN.match(w[0]):        # 先頭の環境変数の代入だけを除く（引数の x=y は残す）
@@ -338,6 +338,44 @@ def git_alias(where, gitdir, name):
         out.append("opaque\tgit のエイリアス（" + name + "）を確認できませんでした")
         return None
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+PROTECTED_PATHS = [".claude", ".gitleaks.toml", ".gitleaksignore"]
+
+def protected_changes(where, gitdir, sub, args):
+    """切り替え先・取り込む変更で、フックや検査設定（.claude など）の中身が変わるか。分からなければ変わるとみなす"""
+    import subprocess
+    if sub in ("pull", "am"):
+        return True                                  # まだ手元に無い変更を取り込む
+    refs = [a for a in args if not a.startswith("-") and a != "--"]
+    if "--" in args:
+        refs = [a for a in args[:args.index("--")] if not a.startswith("-")]
+    if sub in ("checkout", "switch"):
+        if any(a in ("-b", "-B", "-c", "-C", "--orphan") for a in args):
+            refs = refs[1:]                          # 新しいブランチ名の次が起点（無ければ HEAD のまま）
+        refs = refs[:1]
+    if sub == "reset":
+        if not any(a in ("--hard", "--merge", "--keep") for a in args):
+            return False
+        refs = refs[:1] or ["HEAD"]
+    if sub == "rebase" and not refs:
+        refs = ["@{u}"]
+    if not refs:
+        return False
+    base = ["git"] + (["--git-dir", gitdir] if gitdir else [])
+    cwd = where if os.path.isdir(where) else None
+    for r in refs:
+        left = ALIAS_DEADLINE - time.monotonic()
+        if left <= 0:
+            return True
+        pair = [r + "^", r] if sub in ("cherry-pick", "revert") else ["HEAD", r]
+        try:
+            res = subprocess.run(base + ["diff", "--quiet"] + pair + ["--"] + PROTECTED_PATHS,
+                                 cwd=cwd, capture_output=True, timeout=min(5, left))
+        except Exception:
+            return True
+        if res.returncode != 0:                      # 1 = 違いがある、それ以外 = 判断できない
+            return True
+    return False
 
 def heredoc_words(line, arith=0):
     """行の中で本当に始まっているヒアドキュメントの終端語を返す（正規表現では判定しない）。
@@ -624,6 +662,10 @@ def segment(seg, here):
             or (sub == "stash" and rest_args[:1] in (["pop"], ["apply"])) \
             or (sub in ("checkout", "restore", "switch") and any(a in (".", ":/", "-f", "--force") for a in rest_args)):
         touches[0] = True
+    # ブランチの切り替え・マージなどで、フックや検査設定の中身が変わるなら確認を求める
+    if sub in ("checkout", "switch", "merge", "rebase", "cherry-pick", "revert", "pull", "am", "reset"):
+        if protected_changes(c, gd, sub, rest_args):
+            touches[0] = True
     if sub == "add":
         # git add -f / --force は .gitignore に一致するファイルも足す。フックの時点ではまだ実行前なので、
         # 検査用の一時インデックスにも同じファイルを -f で足す（.env を -f で取り込むのを見逃さない）
@@ -715,15 +757,22 @@ if (touches[0] or PROTECTED.search(cmd) or "$\x27" in cmd) and not readonly_ok[0
 STRICT_GIT_SUBS = {"add", "commit", "push", "status", "diff", "log", "show", "fetch", "rev-parse", "ls-files",
                    "branch", "remote", "init"}
 STRICT_CMDS = {"cd", "pwd", "echo", "printf", "true", "ls", "sleep"}
-MSG_SUBST = re.compile(r"\$\(\s*cat\s+<<-?\s*([\x27\"])([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\n.*?\n[ \t]*\2[ \t]*\n\s*\)", re.S)
-MSG_HEREDOC = re.compile(r"<<-?\s*(?:([\x27\"])([A-Za-z_][A-Za-z0-9_]*)\1|\\([A-Za-z_][A-Za-z0-9_]*))[ \t]*\n.*?\n[ \t]*(?:\2|\3)[ \t]*(?=\n|$)", re.S)
+MSG_SUBST = re.compile(r"((?:^|\s)(?:-m|--message)(?:=|\s+)\")\$\(\s*cat\s+<<-?\s*([\x27\"])([A-Za-z_][A-Za-z0-9_]*)\2[ \t]*\n.*?\n[ \t]*\3[ \t]*\n\s*\)", re.S)
+MSG_HEREDOC = re.compile(r"((?:^|\s)(?:-F|--file)(?:=|\s+)-\s*)<<-?\s*(?:([\x27\"])([A-Za-z_][A-Za-z0-9_]*)\2|\\([A-Za-z_][A-Za-z0-9_]*))[ \t]*\n.*?\n[ \t]*(?:\3|\4)[ \t]*(?=\n|$)", re.S)
 
 def strict_problem(text):
-    t = MSG_SUBST.sub("MSG", text)
-    t = MSG_HEREDOC.sub("", t)
+    # コミットメッセージの位置（-m "$(cat <<\x27EOF\x27 …)" と -F - <<\x27EOF\x27）のものだけを、本文ごと除く
+    t = MSG_SUBST.sub(lambda m: m.group(1) + "MSG", text)
+    t = MSG_HEREDOC.sub(lambda m: m.group(1), t)
     # 一重引用符の外の $ と ` は、変数やコマンド置換（中身を決められない）
-    q = None
+    q, skip = None, False
     for k, ch in enumerate(t):
+        if skip:                                  # # コメントは行末まで見ない
+            skip = ch != "\n"
+            continue
+        if not q and ch == "#" and (k == 0 or t[k - 1] in " \t\n;&|"):
+            skip = True
+            continue
         if q:
             if ch == q:
                 q = None
@@ -761,9 +810,11 @@ def strict_problem(text):
         for k, a in enumerate(sg):
             if a.startswith(">") or a == ">&":
                 nxt = sg[k + 1] if k + 1 < len(sg) else ""
-                if not (nxt == "/dev/null" or ("&" in a and nxt.isdigit())):
+                if not (nxt == "/dev/null" or (a == ">&" and nxt.isdigit())):
                     return "リダイレクトによる書き込み"
-        words = [a for k, a in enumerate(sg) if not (a.startswith(">") or (k and sg[k - 1].startswith(">")) or a == "2")]
+        words = [a for k, a in enumerate(sg)
+                 if not (a.startswith(">") or (k and sg[k - 1].startswith(">"))
+                         or (a.isdigit() and k + 1 < len(sg) and sg[k + 1].startswith(">")))]
         if not words:
             continue
         if ASSIGN.match(words[0]):
